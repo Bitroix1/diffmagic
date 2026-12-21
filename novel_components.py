@@ -1,8 +1,16 @@
+import inspect
 import json
 import re
+from datetime import datetime
 from functools import reduce
 from typing import Dict, Set, List
 import networkx as nx
+
+
+def _trace(msg: str) -> None:
+    line = inspect.currentframe().f_back.f_lineno
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    print(f"[{ts}] [novel_components.py:{line}] {msg}", flush=True)
 
 
 def parse_diff_file_novels(diff_path: str) -> Set[int]:
@@ -15,6 +23,7 @@ def parse_diff_file_novels(diff_path: str) -> Set[int]:
     Returns:
         Set of Java uniqueIds that are marked as Novel
     """
+    _trace(f"parse_diff_file_novels START diff_path={diff_path!r}")
     novel_ids = set()
     
     with open(diff_path, 'r') as f:
@@ -27,6 +36,7 @@ def parse_diff_file_novels(diff_path: str) -> Set[int]:
     for match in matches:
         novel_ids.add(int(match))
     
+    _trace(f"parse_diff_file_novels END count={len(novel_ids)}")
     return novel_ids
 
 
@@ -37,6 +47,7 @@ def parse_diff_file_unchangeds(diff_path: str) -> Dict[int,int]:
     Args:
         diff_path: Path to the diff text file
     """
+    _trace(f"parse_diff_file_unchangeds START diff_path={diff_path!r}")
     paired_ids = dict()
 
     with open(diff_path, 'r') as f:
@@ -49,6 +60,7 @@ def parse_diff_file_unchangeds(diff_path: str) -> Dict[int,int]:
         if match:
             paired_ids[int(match[1])] = int(match[2])
 
+    _trace(f"parse_diff_file_unchangeds END count={len(paired_ids)}")
     return paired_ids
 
 def build_node_mappings(syntax_tree: dict) -> Dict[int, dict]:
@@ -320,6 +332,7 @@ def filter_novel_edges(json_path: str, diff_path: str):
     Returns:
         Tuple of (components, unique_id_to_info)
     """
+    _trace(f"filter_novel_edges START json_path={json_path!r} diff_path={diff_path!r}")
     with open(json_path, 'r') as f:
         data = json.load(f)
     
@@ -397,6 +410,10 @@ def filter_novel_edges(json_path: str, diff_path: str):
         if cleaned:
             cleaned_components.append(cleaned)
     
+    _trace(
+        f"filter_novel_edges END json_path={json_path!r} components={len(cleaned_components)} "
+        f"novel_ids={len(novel_unique_ids)}"
+    )
     return cleaned_components, unique_id_to_info, parent_map, novel_unique_ids
 
 
@@ -552,6 +569,7 @@ def create_diff_nodes(
         unify_comps: List of (rhs_id, lhs_id) tuples indicating nodes that should be in same component
         output_path: Path for the output JSON file
     """
+    _trace(f"create_diff_nodes START output_path={output_path!r} unify_comps={len(unify_comps)}")
     lhs_components, lhs_unique_id_to_info, lhs_parent_map, lhs_novel_ids = lhs_results
     rhs_components, rhs_unique_id_to_info, rhs_parent_map, rhs_novel_ids = rhs_results
 
@@ -631,6 +649,8 @@ def create_diff_nodes(
 
     with open(output_path, 'w') as f:
         json.dump(output, f, indent=2)
+
+    _trace(f"create_diff_nodes END output_path={output_path!r} components={len(all_components)}")
 
 
 def get_node_content(node: dict) -> str:
@@ -813,6 +833,7 @@ def create_diff_components(
         unify_comps: List of (rhs_id, lhs_id) tuples indicating nodes that should be in same component
         output_path: Path for the output JSON file
     """
+    _trace(f"create_diff_components START output_path={output_path!r} unify_comps={len(unify_comps)}")
     lhs_components, lhs_unique_id_to_info, lhs_parent_map, lhs_novel_ids = lhs_results
     rhs_components, rhs_unique_id_to_info, rhs_parent_map, rhs_novel_ids = rhs_results
     
@@ -962,9 +983,11 @@ def create_diff_components(
     print(f"  Total components after merging: {len(final_components)}")
     print(f"  Original LHS components: {len(lhs_components_json)}")
     print(f"  Original RHS components: {len(rhs_components_json)}")
+    _trace(f"create_diff_components END output_path={output_path!r} components={len(final_components)}")
 
 
 if __name__ == "__main__":
+    _trace('__main__ block START')
     import os
     base_path = os.path.join(os.path.dirname(__file__), "..", "difftastic", "Files")
     lhs_json_path = os.path.join(base_path, "lhs.json")
@@ -976,11 +999,11 @@ if __name__ == "__main__":
     # Process LHS and RHS
     lhs_results = filter_novel_edges(lhs_json_path, diff_path)
     rhs_results = filter_novel_edges(rhs_json_path, diff_path)
-
+    #!!!
     novels = parse_diff_file_novels(diff_path)
-
+    #!!!
     pairs = parse_diff_file_unchangeds(diff_path)
-
+    #!!!
 
 
 
@@ -1035,10 +1058,13 @@ if __name__ == "__main__":
                 fidx += 1
         return [(-1,-1)] + res + [(len(first),len(second))]
 
-
+    #!!!
+    _trace("rhs_all_sinks / lhs_all_sinks START")
     rhs_all_sinks = reduce(lambda s1,s2: s1.union(s2), (get_sinks(c) for c in rhs_results[0]), set())
     lhs_all_sinks = reduce(lambda s1,s2: s1.union(s2), (get_sinks(c) for c in lhs_results[0]), set())
-
+    _trace(f"rhs_all_sinks / lhs_all_sinks END rhs={len(rhs_all_sinks)} lhs={len(lhs_all_sinks)}")
+    #!!!
+    _trace("unify_comps loop START")
     unify_comps = []
     # We're looking for symmetrical things so you can only do it on one side and not the other, right?
     for rhs_comp in rhs_results[0]:
@@ -1059,13 +1085,19 @@ if __name__ == "__main__":
                     range_this = (n['uniqueId'] for n in  parent['children'][start[0]+1:end[0]] if n['uniqueId'] in rhs_all_sinks)
                     range_match = (n['uniqueId'] for n in parent_match['children'][start[1]+1:end[1]] if n['uniqueId'] in lhs_all_sinks)
                     unify_comps.extend(zip(range_this,range_match))
-
+    _trace(f"unify_comps loop END pairs={len(unify_comps)}")
+    #!!!
+    _trace("unmatched_sinks START")
     unmatched_sinks = set()
     unmatched_sinks.update(filter(lambda s: s not in [c[1] for c in unify_comps], lhs_all_sinks))
     unmatched_sinks.update(filter(lambda s: s not in [c[0] for c in unify_comps], rhs_all_sinks))
-
+    _trace(f"unmatched_sinks END count={len(unmatched_sinks)}")
+    #!!!
     # Create diff_components.json with merged components based on unify_comps
     create_diff_components(lhs_results, rhs_results, unify_comps, lhs_tree, rhs_tree, diff_components_path)
-
+    #!!!
     # Create diff_nodes.json with node reachability counts per merged component
     create_diff_nodes(lhs_results, rhs_results, unify_comps, diff_nodes_path)
+    #!!!
+    _trace('__main__ block END')
+    _trace('after __main__ body')

@@ -13,6 +13,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 
 public class Main {
     // Base directory for input/output files
@@ -22,6 +24,18 @@ public class Main {
     private static StringBuilder logBuffer = new StringBuilder();
     private static PrintStream originalOut;
     private static PrintStream originalErr;
+
+    private static final DateTimeFormatter LOG_TIME_FORMAT =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
+
+    private static void logWithTimestamp(String message) {
+        String location = StackWalker.getInstance()
+                .walk(stream -> stream.skip(1).findFirst()
+                        .map(frame -> frame.getFileName() + ":" + frame.getLineNumber())
+                        .orElse("?:?"));
+        System.out.println("[" + LocalDateTime.now().format(LOG_TIME_FORMAT) + " " + location + "] "
+                + message);
+    }
 
     // Edges in the name resolution graph
     static class Edge {
@@ -54,7 +68,8 @@ public class Main {
         try {
             // Set up logging
             setupLogging();
-            
+            logWithTimestamp("main: start");
+
             File base = new File(BASE_DIR);
             System.out.println("Base absolute path: " + base.getAbsolutePath());
             // Two directories for LHS and RHS comparison
@@ -73,7 +88,7 @@ public class Main {
             java.util.Collections.sort(rhsJavaFiles);  // Sort for consistent ordering
             FilesResult rhsResult = processFiles(rhsJavaFiles, lastLhsUniqueId + 1);
             List<FileDetails> rhsFilesDetails = rhsResult.filesDetails;
-
+//!!!
             // Prepare output structures
             List<Edge> lhsNameResEdges = new ArrayList<>();
             List<Edge> rhsNameResEdges = new ArrayList<>();
@@ -142,10 +157,10 @@ public class Main {
             } catch (IOException e) {
                 System.err.println("\nError saving RHS JSON to file: " + e.getMessage());
             }
-
+//!!!
             executeScript("Shell", "bash", 
                 "../../difftastic/diffmagic.sh");
-            
+        //!!!    
             executeScript("Python", 
                 "python",
                 ".." + File.separator + ".." + File.separator +
@@ -159,6 +174,7 @@ public class Main {
         } catch (Exception e) {
             e.printStackTrace();
         } finally {
+            logWithTimestamp("main: end");
             // Save log and restore original streams
             saveLogAndRestore();
         }
@@ -204,6 +220,7 @@ public class Main {
     }
     
     private static void executeScript(String scriptType, String executable, String scriptPath) {
+        logWithTimestamp("executeScript: start - " + scriptType);
         try {
             System.out.println("\n=== Executing " + scriptType + " Script ===");
             System.out.println("Executable: " + executable);
@@ -234,6 +251,8 @@ public class Main {
         } catch (InterruptedException e) {
             System.err.println(scriptType + " script execution was interrupted: " + e.getMessage());
             Thread.currentThread().interrupt();
+        } finally {
+            logWithTimestamp("executeScript: end - " + scriptType);
         }
     }
     
@@ -253,21 +272,25 @@ public class Main {
     
     // Recursively collect all .java files in a directory
     public static List<String> getAllJavaFiles(File directory) {
+        logWithTimestamp("getAllJavaFiles: start - " + directory.getAbsolutePath());
         List<String> javaFiles = new ArrayList<>();
         
         if (!directory.exists()) {
             System.err.println("Warning: Directory does not exist: " + directory.getAbsolutePath());
+            logWithTimestamp("getAllJavaFiles: end - " + directory.getAbsolutePath() + " (0 files)");
             return javaFiles;
         }
         
         if (!directory.isDirectory()) {
             System.err.println("Warning: Path is not a directory: " + directory.getAbsolutePath());
+            logWithTimestamp("getAllJavaFiles: end - " + directory.getAbsolutePath() + " (0 files)");
             return javaFiles;
         }
         
         File[] files = directory.listFiles();
         if (files == null) {
             System.err.println("Warning: Cannot access directory contents: " + directory.getAbsolutePath());
+            logWithTimestamp("getAllJavaFiles: end - " + directory.getAbsolutePath() + " (0 files)");
             return javaFiles;
         }
         
@@ -281,6 +304,8 @@ public class Main {
                 javaFiles.add(file.getAbsolutePath());
             }
         }
+        logWithTimestamp("getAllJavaFiles: end - " + directory.getAbsolutePath()
+                + " (" + javaFiles.size() + " files)");
         return javaFiles;
     }
     
@@ -293,6 +318,9 @@ public class Main {
     private static FilesResult processFiles(
             List<String> javaFiles,
             int startUniqueId) throws Exception {
+        logWithTimestamp("processFiles: start (files=" + javaFiles.size()
+                + ", startUniqueId=" + startUniqueId + ")");
+        try {
         List<FileDetails> filesDetails = new ArrayList<>();
 
         // Classpath setup
@@ -393,9 +421,20 @@ public class Main {
         res.fakeNodeIds = edgeAdder.getFakeNodeUids();
 
         return res;
+        } finally {
+            logWithTimestamp("processFiles: end");
+        }
     }
     
     private static void assignDFSIds(Map<String, Object> node, int[] idCounter) {
+        assignDFSIds(node, idCounter, true);
+    }
+
+    private static void assignDFSIds(Map<String, Object> node, int[] idCounter, boolean rootCall) {
+        if (rootCall) {
+            logWithTimestamp("assignDFSIds: start");
+        }
+        try {
         if (node == null) {
             return;
         }
@@ -428,8 +467,13 @@ public class Main {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> childMap = (Map<String, Object>) child;
                     // Recursively process this child completely before moving to next sibling
-                    assignDFSIds(childMap, idCounter);
+                    assignDFSIds(childMap, idCounter, false);
                 }
+            }
+        }
+        } finally {
+            if (rootCall) {
+                logWithTimestamp("assignDFSIds: end");
             }
         }
     }
