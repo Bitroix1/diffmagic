@@ -125,7 +125,7 @@ public class Main {
             rhsOutput.put("fakeNodes", rhsResult.fakeNodeIds);
 
             // Stream JSON directly to files to avoid huge in-memory strings
-            Gson gson = new GsonBuilder().setPrettyPrinting().create();
+            Gson gson = new GsonBuilder().disableHtmlEscaping().create();
 
             // Save LHS JSON to file
             try (FileWriter file = new FileWriter(BASE_DIR + "lhs.json")) {
