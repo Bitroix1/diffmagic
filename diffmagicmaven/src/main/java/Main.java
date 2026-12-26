@@ -96,24 +96,37 @@ public class Main {
                 rhsSyntaxes.put(fileName, fileDetails.syntax);
             }
 
-            // Assign IDs in interleaved order
+            // Assign IDs per file pair, matching LHS and RHS files by name.
+            // Pairing by iterator position breaks the ordering when a file is
+            // added or removed, because later files get paired with the wrong
+            // counterpart (or not at all).
+            // For every file present on both sides, LHS gets DFS IDs 1..N and
+            // RHS gets N+1..N+M so the IDs match what difftastic expects for
+            // that file pair.
             int[] idCounter = {1};
-            java.util.Iterator<Map.Entry<String, Object>> lhsIter = lhsSyntaxes.entrySet().iterator();
-            java.util.Iterator<Map.Entry<String, Object>> rhsIter = rhsSyntaxes.entrySet().iterator();
-            
-            // order breaks if there are added files- TODO
-            while (lhsIter.hasNext() && rhsIter.hasNext()) {
+            java.util.TreeSet<String> allFileNames = new java.util.TreeSet<>();
+            allFileNames.addAll(lhsSyntaxes.keySet());
+            allFileNames.addAll(rhsSyntaxes.keySet());
+
+            for (String fileName : allFileNames) {
+                Object lhsFile = lhsSyntaxes.get(fileName);
+                Object rhsFile = rhsSyntaxes.get(fileName);
+
                 idCounter[0] = 1;
-                // Assign IDs to LHS file
-                Map.Entry<String, Object> lhsEntry = lhsIter.next();
-                if (lhsEntry.getValue() instanceof Map) {
-                    assignDFSIds((Map<String, Object>) lhsEntry.getValue(), idCounter);
-                }
-                
-                // Assign IDs to corresponding RHS file
-                Map.Entry<String, Object> rhsEntry = rhsIter.next();
-                if (rhsEntry.getValue() instanceof Map) {
-                    assignDFSIds((Map<String, Object>) rhsEntry.getValue(), idCounter);
+                if (lhsFile instanceof Map && rhsFile instanceof Map) {
+                    // Both sides exist: LHS DFS = 1..N, RHS DFS = N+1..N+M.
+                    assignDFSIds((Map<String, Object>) lhsFile, idCounter);
+                    assignDFSIds((Map<String, Object>) rhsFile, idCounter);
+                } else {
+                    // File exists on one side only (added or removed). Assign IDs
+                    // independently so the JSON stays complete, but do not pair it
+                    // with another file.
+                    if (lhsFile instanceof Map) {
+                        assignDFSIds((Map<String, Object>) lhsFile, idCounter);
+                    }
+                    if (rhsFile instanceof Map) {
+                        assignDFSIds((Map<String, Object>) rhsFile, idCounter);
+                    }
                 }
             }
 
