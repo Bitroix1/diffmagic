@@ -778,27 +778,72 @@ def create_diff_nodes(
         json.dump(output, f, indent=2)
 
 
+FALLBACK_COMPONENT_NAME = "Can't generate name"
+
+_NODE_INDEX_CACHE = {}
+
+
+def get_node_index(tree: dict) -> Dict[int, tuple]:
+    """Build and cache a map from uniqueId to (node, parent) for a syntax tree."""
+    key = id(tree)
+    cached = _NODE_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] is tree:
+        return cached[1]
+    index = {}
+    if isinstance(tree, dict):
+        if 'nodeClass' in tree:
+            stack = [(tree, None)]
+        else:
+            stack = [(value, None) for value in tree.values() if isinstance(value, dict)]
+        while stack:
+            node, parent = stack.pop()
+            unique_id = node.get('uniqueId')
+            if unique_id is not None and unique_id not in index:
+                index[unique_id] = (node, parent)
+            for child in node.get('children', []):
+                if isinstance(child, dict):
+                    stack.append((child, node))
+    _NODE_INDEX_CACHE[key] = (tree, index)
+    return index
+
+
+def find_id(tree: dict, id: int) -> tuple:
+    """Find a node and its parent by uniqueId. Iterative, so deep trees are safe."""
+    return get_node_index(tree).get(id, (None, None))
+
+
 def get_node_content(node: dict) -> str:
     """Extract display content from a syntax node.
     SimpleName nodes have 'content'; QualifiedName nodes are lists whose
     content must be reconstructed by joining their leaf SimpleName children."""
+    if not isinstance(node, dict):
+        return ''
     if 'content' in node:
-        return node['content']
+        content = node['content']
+        return content if isinstance(content, str) else ''
     # QualifiedName (or other list nodes): recursively collect leaf content
     parts = []
     for child in node.get('children', []):
         if isinstance(child, dict):
-            parts.append(get_node_content(child))
-    return '.'.join(parts) if parts else node.get('open_content', '')
+            part = get_node_content(child)
+            if part:
+                parts.append(part)
+    if parts:
+        return '.'.join(parts)
+    open_content = node.get('open_content', '')
+    return open_content if isinstance(open_content, str) else ''
 
 
 def generate_rename_name(
         lhs_node: dict, lhs_parent: dict, lhs_tree: dict,
         rhs_node: dict, rhs_parent: dict, rhs_tree: dict) -> str:
-    parent_class = lhs_parent['nodeClass']
-    assert(lhs_node['nodeClass'] == 'SimpleName' and rhs_node['nodeClass'] == 'SimpleName')
+    if not lhs_node or not rhs_node:
+        return ''
     lhs_name = get_node_content(lhs_node)
     rhs_name = get_node_content(rhs_node)
+    if not lhs_name and not rhs_name:
+        return ''
+    parent_class = lhs_parent.get('nodeClass', '') if lhs_parent else ''
     if parent_class == 'TypeDeclaration':
         renamed_kind = 'type'
     elif parent_class == 'VariableDeclarationFragment':
@@ -808,124 +853,153 @@ def generate_rename_name(
     elif parent_class == 'MethodDeclaration':
         renamed_kind = 'method'
     else:
-        assert False, parent_class
+        renamed_kind = 'name'
     base_name = f"{renamed_kind} renamed from {lhs_name} to {rhs_name}"
     # Walk up ancestors to find enclosing method or class
     current_node = lhs_parent
     while current_node:
-        _, ancestor = find_id(lhs_tree, current_node['uniqueId'])
+        _, ancestor = find_id(lhs_tree, current_node.get('uniqueId'))
         if ancestor is None:
             break
-        if ancestor['nodeClass'] == 'MethodDeclaration':
-            method_name = get_node_content(ancestor['children'][0])
-            base_name += f' in {method_name}'
+        if ancestor.get('nodeClass') == 'MethodDeclaration':
+            children = [c for c in ancestor.get('children', []) if isinstance(c, dict)]
+            method_name = get_node_content(children[0]) if children else ''
+            if method_name:
+                base_name += f' in {method_name}'
             break
-        if ancestor['nodeClass'] in ('TypeDeclaration', 'EnumDeclaration', 'AnnotationTypeDeclaration',
-                                     'RecordDeclaration', 'AnonymousClassDeclaration'):
-            if ancestor['nodeClass'] != 'AnonymousClassDeclaration' and ancestor.get('children'):
-                class_name = get_node_content(ancestor['children'][0])
-                base_name += f' in {class_name}'
+        if ancestor.get('nodeClass') in ('TypeDeclaration', 'EnumDeclaration', 'AnnotationTypeDeclaration',
+                                         'RecordDeclaration', 'AnonymousClassDeclaration'):
+            if ancestor.get('nodeClass') != 'AnonymousClassDeclaration':
+                children = [c for c in ancestor.get('children', []) if isinstance(c, dict)]
+                class_name = get_node_content(children[0]) if children else ''
+                if class_name:
+                    base_name += f' in {class_name}'
             break
         current_node = ancestor
     return base_name
+
 
 def find_descendant(node: dict, node_class: str) -> dict | None:
     """Find the first descendant node with the given nodeClass (depth-first)."""
     if node.get('nodeClass') == node_class:
         return node
     for child in node.get('children', []):
-        result = find_descendant(child, node_class)
-        if result is not None:
-            return result
+        if isinstance(child, dict):
+            result = find_descendant(child, node_class)
+            if result is not None:
+                return result
+    return None
+
+
+TYPE_NODE_CLASSES = ('PrimitiveType', 'SimpleType', 'ArrayType', 'ParameterizedType', 'QualifiedType',
+                     'WildcardType', 'UnionType', 'IntersectionType', 'NameQualifiedType')
+TYPE_DECLARATION_CLASSES = ('TypeDeclaration', 'EnumDeclaration', 'AnnotationTypeDeclaration',
+                            'RecordDeclaration', 'AnonymousClassDeclaration')
+
+
+def get_declaration_name_node(node: dict) -> dict | None:
+    """Best-effort lookup of the name node of a declaration."""
+    node_class = node.get('nodeClass', '')
+    children = [c for c in node.get('children', []) if isinstance(c, dict)]
+    if node_class == 'MethodDeclaration':
+        for child in children:
+            if child.get('nodeClass') in ('SimpleName', 'QualifiedName'):
+                return child
+    elif node_class in ('VariableDeclarationStatement', 'FieldDeclaration'):
+        vdf = find_descendant(node, 'VariableDeclarationFragment')
+        if vdf is not None:
+            vdf_children = [c for c in vdf.get('children', []) if isinstance(c, dict)]
+            if vdf_children:
+                return vdf_children[0]
+    elif node_class in ('SingleVariableDeclaration', 'TypeParameter', 'ImportDeclaration'):
+        if children:
+            return children[0]
     return None
 
 
 def generate_addrem_name(node: dict, add: bool, tree: dict, action: str = None,
-                         include_location: bool = True) -> str:
+                         include_location: bool = True, _visited: set = None) -> str:
     if action is None:
         action = 'added' if add else 'removed'
-    node_class = node['nodeClass']
+    if not isinstance(node, dict):
+        return ''
+    if _visited is None:
+        _visited = set()
+    unique_id = node.get('uniqueId')
+    if unique_id is not None:
+        if unique_id in _visited:
+            return ''
+        _visited.add(unique_id)
+    node_class = node.get('nodeClass', '')
     if node_class == 'VariableDeclarationStatement':
         added_kind = 'variable'
-        name_loc = node['children'][1]['children'][0]['children'][0]
+        name_loc = get_declaration_name_node(node)
     elif node_class == 'MethodDeclaration':
         added_kind = 'method'
-        name_loc = node['children'][0]
-    elif node_class in ('PrimitiveType', 'SimpleType', 'ArrayType', 'ParameterizedType', 'QualifiedType', 'WildcardType', 'UnionType', 'IntersectionType', 'NameQualifiedType'): #TODO kill me
-        added_kind = ''
-        _, parent = find_id(tree, node['uniqueId'])
-        assert parent is not None, f"Type node {node.get('uniqueId')} has no parent"
-        if parent['nodeClass'] == 'VariableDeclarationStatement':
-            name_loc = parent['children'][1]['children'][0]['children'][0]
-        elif parent['nodeClass'] == 'FieldDeclaration':
-            # FieldDeclaration: find VariableDeclarationFragment (may be nested under Structural)
-            vdf = find_descendant(parent, 'VariableDeclarationFragment')
-            assert vdf is not None, f'No VariableDeclarationFragment found in FieldDeclaration {parent.get("uniqueId")}'
-            name_loc = vdf['children'][0]
-        elif parent['nodeClass'] == 'SingleVariableDeclaration':
-            name_loc = parent['children'][0]
-        else:
-            # Delegate upward for any other parent (e.g. nested inside another type node)
-            return generate_addrem_name(parent, add, tree, action, include_location)
+        name_loc = get_declaration_name_node(node)
+    elif node_class in TYPE_NODE_CLASSES:
+        # A type node is not a declaration by itself. Use its parent declaration.
+        _, parent = find_id(tree, unique_id)
+        if parent is None:
+            return ''
+        return generate_addrem_name(parent, add, tree, action, include_location, _visited)
     elif node_class == 'FieldDeclaration':
         added_kind = 'field'
-        # Find VariableDeclarationFragment (may be nested under Structural after modifier additions)
-        vdf = find_descendant(node, 'VariableDeclarationFragment')
-        assert vdf is not None, f'No VariableDeclarationFragment found in FieldDeclaration {node.get("uniqueId")}'
-        name_loc = vdf['children'][0]
+        name_loc = get_declaration_name_node(node)
     elif node_class == 'SingleVariableDeclaration':
         added_kind = 'parameter'
-        name_loc = node['children'][0]
+        name_loc = get_declaration_name_node(node)
     elif node_class == 'TypeParameter':
         added_kind = 'type parameter'
-        name_loc = node['children'][0]
-        tree = rhs_tree if add else lhs_tree
-        _, tp_parent = find_id(tree, node['uniqueId'])
-        if tp_parent and tp_parent['nodeClass'] == 'Structural':
-            _, tp_grandparent = find_id(tree, tp_parent['uniqueId'])
-            if tp_grandparent and tp_grandparent['nodeClass'] in ('TypeDeclaration', 'MethodDeclaration'):
-                owner_name = get_node_content(tp_grandparent['children'][0])
-                assert name_loc['nodeClass'] == 'SimpleName'
-                location = f' in {owner_name}' if include_location else ''
-                return f'{added_kind} {get_node_content(name_loc)} {action}{location}'
+        name_loc = get_declaration_name_node(node)
     elif node_class == 'ImportDeclaration':
         added_kind = 'import'
-        name_loc = node['children'][0]
+        name_loc = get_declaration_name_node(node)
     elif node_class in ('SimpleName', 'Structural'):
-        # Type-name SimpleName or transparent Structural wrapper — delegate to parent.
-        _, parent = find_id(tree, node['uniqueId'])
-        assert parent is not None, f"SimpleName sink {node.get('uniqueId')} has no parent in tree"
-        return generate_addrem_name(parent, add, tree, action, include_location)
-    else:
-        # Unknown / expression-level node — walk up to the nearest recognizable declaration.
-        _, parent = find_id(tree, node['uniqueId'])
+        # Type-name SimpleName or transparent Structural wrapper - delegate to parent.
+        _, parent = find_id(tree, unique_id)
         if parent is None:
-            # Reached the tree root (e.g. CompilationUnit) without a recognizable declaration
-            content = node.get('content', node_class)
-            return f'{content} {action}'
-        return generate_addrem_name(parent, add, tree, action, include_location)
-    assert name_loc['nodeClass'] == 'SimpleName' or name_loc['nodeClass'] == 'QualifiedName' #TODO, fix
-    base_name = f'{added_kind} {get_node_content(name_loc)} {action}'
+            return ''
+        return generate_addrem_name(parent, add, tree, action, include_location, _visited)
+    else:
+        # Unknown / expression-level node - walk up to the nearest recognizable declaration.
+        _, parent = find_id(tree, unique_id)
+        if parent is None:
+            content = get_node_content(node)
+            return f'{content} {action}' if content else ''
+        return generate_addrem_name(parent, add, tree, action, include_location, _visited)
+
+    if not isinstance(name_loc, dict):
+        return ''
+    name_text = get_node_content(name_loc)
+    if not name_text:
+        return ''
+    base_name = f'{added_kind} {name_text} {action}'
     # Find enclosing method or class by walking up ancestors
     if include_location:
         current_node = node
         while current_node:
-            _, ancestor = find_id(tree, current_node['uniqueId'])
+            _, ancestor = find_id(tree, current_node.get('uniqueId'))
             if ancestor is None:
                 break
-            if ancestor['nodeClass'] == 'MethodDeclaration':
-                method_name = get_node_content(ancestor['children'][0])
-                base_name += f' in {method_name}'
+            ancestor_class = ancestor.get('nodeClass', '')
+            if ancestor_class == 'MethodDeclaration':
+                children = [c for c in ancestor.get('children', []) if isinstance(c, dict)]
+                method_name = get_node_content(children[0]) if children else ''
+                if method_name:
+                    base_name += f' in {method_name}'
                 break
-            if ancestor['nodeClass'] in ('TypeDeclaration', 'EnumDeclaration', 'AnnotationTypeDeclaration',
-                                         'RecordDeclaration', 'AnonymousClassDeclaration'):
+            if ancestor_class in TYPE_DECLARATION_CLASSES:
                 # children[0] is the SimpleName for named types; AnonymousClassDeclaration has no name
-                if ancestor['nodeClass'] != 'AnonymousClassDeclaration' and ancestor.get('children'):
-                    class_name = get_node_content(ancestor['children'][0])
-                    base_name += f' in {class_name}'
+                if ancestor_class != 'AnonymousClassDeclaration':
+                    children = [c for c in ancestor.get('children', []) if isinstance(c, dict)]
+                    class_name = get_node_content(children[0]) if children else ''
+                    if class_name:
+                        base_name += f' in {class_name}'
                 break
             current_node = ancestor
     return base_name
+
 
 def get_top_reachability_node_id(edges: List[dict], parent_map: Dict[int, int],
                                 novel_ids: Set[int], cache: Dict[int, int]) -> int | None:
@@ -1067,49 +1141,60 @@ def create_diff_components(
             component_kind = get_kind()
             tos = {c['to']['java_id'] for c in component_changes}
             reachability_cache = {}
-            if component_kind == 'rename':
-                sinks_matched = list(filter(lambda sinks: sinks[0] in tos or sinks[1] in tos, unify_comps))
-                if sinks_matched:
-                    rhs_sink, lhs_sink = sinks_matched[0]
-                    rhs_node, rhs_parent = find_id(rhs_tree, rhs_sink)
-                    lhs_node, lhs_parent = find_id(lhs_tree, lhs_sink)
-                    name = generate_rename_name(lhs_node, lhs_parent, lhs_tree, rhs_node, rhs_parent, rhs_tree)
+            name = ''
+            try:
+                if component_kind == 'rename':
+                    sinks_matched = list(filter(lambda sinks: sinks[0] in tos or sinks[1] in tos, unify_comps))
+                    if sinks_matched:
+                        rhs_sink, lhs_sink = sinks_matched[0]
+                        rhs_node, rhs_parent = find_id(rhs_tree, rhs_sink)
+                        lhs_node, lhs_parent = find_id(lhs_tree, lhs_sink)
+                        name = generate_rename_name(lhs_node, lhs_parent, lhs_tree, rhs_node, rhs_parent, rhs_tree)
+                    else:
+                        name = ''
+                elif component_kind == 'add':
+                    rhs_edges = [c for c in component_changes if c['kind'] == 'Addition']
+                    top_id = get_top_reachability_node_id(rhs_edges, rhs_parent_map, rhs_novel_ids, reachability_cache)
+                    rhs_node, _ = find_id(rhs_tree, top_id) if top_id is not None else (None, None)
+                    name = generate_addrem_name(rhs_node, True, rhs_tree) if rhs_node else ''
+                elif component_kind == 'delete':
+                    lhs_edges = [c for c in component_changes if c['kind'] == 'Removal']
+                    top_id = get_top_reachability_node_id(lhs_edges, lhs_parent_map, lhs_novel_ids, reachability_cache)
+                    lhs_node, _ = find_id(lhs_tree, top_id) if top_id is not None else (None, None)
+                    name = generate_addrem_name(lhs_node, False, lhs_tree) if lhs_node else ''
+                elif component_kind == 'move':
+                    lhs_edges = [c for c in component_changes if c['kind'] == 'Removal']
+                    rhs_edges = [c for c in component_changes if c['kind'] == 'Addition']
+                    top_id = get_top_reachability_node_id(rhs_edges, rhs_parent_map, rhs_novel_ids, reachability_cache)
+                    rhs_node, _ = find_id(rhs_tree, top_id) if top_id is not None else (None, None)
+                    source_files = {c['from'].get('file') for c in lhs_edges} - {None, 'Unknown', ''}
+                    target_files = {c['from'].get('file') for c in rhs_edges} - {None, 'Unknown', ''}
+                    source_file = next(iter(source_files)) if len(source_files) == 1 else None
+                    target_file = next(iter(target_files)) if len(target_files) == 1 else None
+                    if source_file and target_file and source_file != target_file:
+                        if source_file.endswith('.java'):
+                            source_file = source_file[:-5]
+                        if target_file.endswith('.java'):
+                            target_file = target_file[:-5]
+                        name = generate_addrem_name(
+                            rhs_node, True, rhs_tree,
+                            action=f'moved from {source_file} to {target_file}',
+                            include_location=False) if rhs_node else ''
+                    else:
+                        name = generate_addrem_name(rhs_node, True, rhs_tree, action='moved') if rhs_node else ''
                 else:
-                    name = ''
-            elif component_kind == 'add':
-                rhs_edges = [c for c in component_changes if c['kind'] == 'Addition']
-                top_id = get_top_reachability_node_id(rhs_edges, rhs_parent_map, rhs_novel_ids, reachability_cache)
-                rhs_node, _ = find_id(rhs_tree, top_id) if top_id is not None else (None, None)
-                name = generate_addrem_name(rhs_node, True, rhs_tree) if rhs_node else ''
-            elif component_kind == 'delete':
-                lhs_edges = [c for c in component_changes if c['kind'] == 'Removal']
-                top_id = get_top_reachability_node_id(lhs_edges, lhs_parent_map, lhs_novel_ids, reachability_cache)
-                lhs_node, _ = find_id(lhs_tree, top_id) if top_id is not None else (None, None)
-                name = generate_addrem_name(lhs_node, False, lhs_tree) if lhs_node else ''
-            elif component_kind == 'move':
-                lhs_edges = [c for c in component_changes if c['kind'] == 'Removal']
-                rhs_edges = [c for c in component_changes if c['kind'] == 'Addition']
-                top_id = get_top_reachability_node_id(rhs_edges, rhs_parent_map, rhs_novel_ids, reachability_cache)
-                rhs_node, _ = find_id(rhs_tree, top_id) if top_id is not None else (None, None)
-                source_files = {c['from'].get('file') for c in lhs_edges} - {None, 'Unknown', ''}
-                target_files = {c['from'].get('file') for c in rhs_edges} - {None, 'Unknown', ''}
-                source_file = next(iter(source_files)) if len(source_files) == 1 else None
-                target_file = next(iter(target_files)) if len(target_files) == 1 else None
-                if source_file and target_file and source_file != target_file:
-                    if source_file.endswith('.java'):
-                        source_file = source_file[:-5]
-                    if target_file.endswith('.java'):
-                        target_file = target_file[:-5]
-                    name = generate_addrem_name(
-                        rhs_node, True, rhs_tree,
-                        action=f'moved from {source_file} to {target_file}',
-                        include_location=False) if rhs_node else ''
-                else:
-                    name = generate_addrem_name(rhs_node, True, rhs_tree, action='moved') if rhs_node else ''
-            else:
-                raise Exception()
+                    raise Exception()
 
-            final_component_name = name[0].upper() + name[1:] if name else ''
+            except Exception as exc:
+                print(f"Warning: could not generate name for component {component_id}: {exc}")
+                name = ''
+
+            used_fallback = not name
+            if used_fallback:
+                print(f"Warning: can't generate name for component {component_id} ({component_kind}); using fallback")
+                name = FALLBACK_COMPONENT_NAME
+
+            final_component_name = name[0].upper() + name[1:] if name else FALLBACK_COMPONENT_NAME
 
             # If all edges belong to a single file, append "in file X" to disambiguate
             all_files = set()
@@ -1169,25 +1254,6 @@ if __name__ == "__main__":
         lhs_tree = json.load(f)['syntax']
     with open(rhs_json_path, 'r') as f:
         rhs_tree = json.load(f)['syntax']
-
-    def find_id(tree: dict, id: int) -> (dict | None, dict | None):
-        def find_id_internal(tree: dict, parent: dict) -> (dict | None, dict | None):
-            if tree['uniqueId'] == id:
-                return (tree, parent)
-            else:
-                if 'children' not in tree:
-                    return (None, None)
-                for child in tree['children']:
-                    (node,parent) = find_id_internal(child,tree)
-                    if node:
-                        return (node, parent)
-                return (None, None)
-
-        for cu in tree.values():
-            (node,parent) = find_id_internal(cu, None)
-            if node:
-                return (node, parent)
-        return (None, None)
 
     def get_sinks(component: List[dict]) -> set[int]:
         froms = set(e['fromUniqueId'] for e in component)
