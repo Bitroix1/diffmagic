@@ -309,6 +309,106 @@ def faster_find_connected_components(edges: List[dict]) -> List[List[dict]]:
     return edge_components
 
 
+def merge_components_by_collapsed_nodes(components: List[List[dict]],
+                                         parent_map: Dict[int, int],
+                                         novel_unique_ids: Set[int]) -> List[List[dict]]:
+    """Merge components that are linked through the same changed code chunk.
+
+    Raw connected components are built from edge endpoints. Two different kinds
+    of edges (for example NameRes and ArgToParam) can link different leaf nodes
+    of the same two changed chunks, so they end up in separate components.
+    Collapse every endpoint to its largest novel ancestor and merge components
+    that share a collapsed chunk through a cross-chunk edge. Components with
+    only self-loop edges (changes inside one chunk) stay separate.
+    """
+    if len(components) < 2:
+        return components
+
+    parent = list(range(len(components)))
+
+    def find(x):
+        if parent[x] != x:
+            parent[x] = find(parent[x])
+        return parent[x]
+
+    def union(x, y):
+        px, py = find(x), find(y)
+        if px != py:
+            parent[px] = py
+
+    cache = {}
+    node_owner = {}
+    for idx, component in enumerate(components):
+        for edge in component:
+            from_col = find_largest_novel_ancestor(
+                edge['fromUniqueId'], parent_map, novel_unique_ids, cache)
+            to_col = find_largest_novel_ancestor(
+                edge['toUniqueId'], parent_map, novel_unique_ids, cache)
+            if from_col == to_col:
+                continue
+            for node in (from_col, to_col):
+                owner = node_owner.get(node)
+                if owner is None:
+                    node_owner[node] = idx
+                else:
+                    union(idx, owner)
+
+    merged = {}
+    for idx, component in enumerate(components):
+        merged.setdefault(find(idx), []).extend(component)
+    result = list(merged.values())
+    result.sort(key=len, reverse=True)
+    return result
+
+
+def prune_edges_to_owned_chunks(components: List[List[dict]],
+                                parent_map: Dict[int, int],
+                                novel_unique_ids: Set[int]) -> List[List[dict]]:
+    """Keep each changed chunk in only one component.
+
+    A chunk (largest novel ancestor of an edge endpoint) that has a component
+    made only of edges inside that chunk owns the chunk. Edges that touch a
+    chunk owned by another component are removed, so the nodes of one chunk
+    do not show up in several components.
+    """
+    if not components:
+        return components
+
+    cache = {}
+    collapsed_edges = []
+    for component in components:
+        collapsed = []
+        for edge in component:
+            from_col = find_largest_novel_ancestor(
+                edge['fromUniqueId'], parent_map, novel_unique_ids, cache)
+            to_col = find_largest_novel_ancestor(
+                edge['toUniqueId'], parent_map, novel_unique_ids, cache)
+            collapsed.append((edge, from_col, to_col))
+        collapsed_edges.append(collapsed)
+
+    owner = {}
+    # A component whose edges all collapse to one chunk owns that chunk.
+    for idx, collapsed in enumerate(collapsed_edges):
+        chunks = {c for _, from_col, to_col in collapsed
+                  for c in (from_col, to_col)}
+        if len(chunks) == 1:
+            owner.setdefault(next(iter(chunks)), idx)
+    # Any other chunk belongs to the component that contains it.
+    for idx, collapsed in enumerate(collapsed_edges):
+        for _, from_col, to_col in collapsed:
+            owner.setdefault(from_col, idx)
+            owner.setdefault(to_col, idx)
+
+    result = []
+    for idx, collapsed in enumerate(collapsed_edges):
+        kept = [edge for edge, from_col, to_col in collapsed
+                if owner[from_col] == idx and owner[to_col] == idx]
+        if kept:
+            result.append(kept)
+    result.sort(key=len, reverse=True)
+    return result
+
+
 def filter_novel_edges(json_path: str, diff_path: str):
     """
     Filter novel edges from JSON using Java uniqueIds from result.txt.
@@ -386,6 +486,12 @@ def filter_novel_edges(json_path: str, diff_path: str):
 
     # Find connected components as lists of edges (fake node edges provide cross-file bridging)
     components = find_connected_components(external_edges)
+
+    # Merge components linked through the same collapsed changed chunk
+    components = merge_components_by_collapsed_nodes(components, parent_map, novel_unique_ids)
+
+    # Remove edges that reach into a chunk owned by another component
+    components = prune_edges_to_owned_chunks(components, parent_map, novel_unique_ids)
     
     # Remove edges involving fake nodes from components: they served only as
     # bridge for connectivity and shouldn't appear in the UI.
@@ -1312,7 +1418,7 @@ if __name__ == "__main__":
     unmatched_sinks.update(filter(lambda s: s not in [c[0] for c in unify_comps], rhs_all_sinks))
 
     # Find deletion/addition component pairs with exactly the same code (moves)
-    move_comps = find_move_components(lhs_results, rhs_results, unify_comps, lhs_tree, rhs_tree)
+    move_comps = [] # find_move_components(lhs_results, rhs_results, unify_comps, lhs_tree, rhs_tree)
 
     # Create diff_components.json with merged components based on unify_comps
     create_diff_components(lhs_results, rhs_results, unify_comps, lhs_tree, rhs_tree,
